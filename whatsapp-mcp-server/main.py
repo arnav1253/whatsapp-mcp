@@ -6,7 +6,9 @@ from typing import Any
 
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.github import GitHubProvider
+from mcp.types import ContentBlock, TextContent
 
+from media_convert import build_media_content
 from whatsapp import (
     download_media as whatsapp_download_media,
 )
@@ -21,6 +23,9 @@ from whatsapp import (
 )
 from whatsapp import (
     get_last_interaction as whatsapp_get_last_interaction,
+)
+from whatsapp import (
+    get_media_metadata as whatsapp_get_media_metadata,
 )
 from whatsapp import (
     get_message_context as whatsapp_get_message_context,
@@ -222,6 +227,8 @@ def list_messages(
     """Get WhatsApp messages matching specified criteria with optional context.
 
     Each message includes sender_display showing "Name (phone)" for easy identification.
+    Media messages also expose has_media=true plus filename and mime; call download_media
+    (with the message id + chat_jid) to pull the attachment's content inline.
 
     Args:
         after: ISO-8601 date string (e.g., "2026-01-01" or "2026-01-01T09:00:00")
@@ -346,22 +353,40 @@ def get_message_context(message_id: str, before: int = 5, after: int = 5) -> dic
 
 
 @mcp.tool()
-def download_media(message_id: str, chat_jid: str) -> dict[str, Any]:
-    """Download media from a WhatsApp message and get the local file path.
+def download_media(message_id: str, chat_jid: str) -> list[ContentBlock]:
+    """Download a WhatsApp message's attachment and return its CONTENT inline for Claude to read.
+
+    This server is called from Anthropic's cloud (not your device), so a local file path is
+    useless. Instead the attachment is converted on the server into model-ingestible content:
+
+      - images (jpg/png/gif/webp) -> image content (Claude vision reads it)
+      - PDFs -> BOTH the extracted text (all pages) AND the first 15 pages rasterized to
+        images at 150 DPI (scanned PDFs carry their content only in the page images)
+      - docx / xlsx / pptx / csv / txt -> extracted plain text / light markdown
+      - audio / video / other binaries -> a short text summary only (not inlined)
+
+    Call this when a message returned by list_messages / get_message_context has
+    has_media=true. Large PDFs/images are capped (page count, per-image size, text length)
+    with explicit notes when a cap fires.
 
     Args:
         message_id: The ID of the message containing the media
         chat_jid: The JID of the chat containing the message
-
-    Returns:
-        A dictionary containing success status, a status message, and the file path if successful
     """
-    file_path = whatsapp_download_media(message_id, chat_jid)
-
-    if file_path:
-        return {"success": True, "message": "Media downloaded successfully", "file_path": file_path}
-    else:
-        return {"success": False, "message": "Failed to download media"}
+    path = whatsapp_download_media(message_id, chat_jid)
+    if not path:
+        return [
+            TextContent(
+                type="text",
+                text=(
+                    f"Failed to download media for message {message_id} in chat {chat_jid}. "
+                    "The message may contain no media, or its media info is incomplete/expired "
+                    "on the bridge."
+                ),
+            )
+        ]
+    media_type, filename = whatsapp_get_media_metadata(message_id, chat_jid)
+    return build_media_content(path, filename, media_type)
 
 
 def shutdown_handler(signum, frame):

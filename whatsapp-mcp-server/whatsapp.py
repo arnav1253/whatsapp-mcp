@@ -1,4 +1,5 @@
 import json
+import mimetypes
 import os
 import os.path
 import sqlite3
@@ -57,6 +58,7 @@ class Message:
     id: str
     chat_name: str | None = None
     media_type: str | None = None
+    filename: str | None = None
 
 
 @dataclass
@@ -121,7 +123,26 @@ def msg_to_dict(message: Message, include_sender_name: bool = True) -> dict[str,
         "chat_jid": message.chat_jid,
         "chat_name": message.chat_name,
         "media_type": message.media_type,
+        # Media hints so Claude knows when/what to fetch via download_media.
+        "has_media": bool(message.media_type),
+        "filename": message.filename,
+        "mime": _guess_mime(message.filename, message.media_type),
     }
+
+
+def _guess_mime(filename: str | None, media_type: str | None) -> str | None:
+    """Best-effort MIME from the original filename extension, falling back to the coarse
+    WhatsApp media_type. Only a hint — download_media re-detects from the bytes."""
+    if filename:
+        guessed, _ = mimetypes.guess_type(filename, strict=False)
+        if guessed:
+            return guessed
+    return {
+        "image": "image/jpeg",
+        "video": "video/mp4",
+        "audio": "audio/ogg",
+        "document": "application/octet-stream",
+    }.get(media_type or "")
 
 
 def chat_to_dict(chat: "Chat") -> dict[str, Any]:
@@ -383,7 +404,7 @@ def list_messages(
 
         # Build base query
         query_parts = [
-            "SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type FROM messages"
+            "SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type, messages.filename FROM messages"
         ]
         query_parts.append("JOIN chats ON messages.chat_jid = chats.jid")
         where_clauses = []
@@ -448,6 +469,7 @@ def list_messages(
                 chat_jid=msg[5],
                 id=msg[6],
                 media_type=msg[7],
+                filename=msg[8],
             )
             result.append(message)
 
@@ -491,7 +513,7 @@ def get_message_context(message_id: str, before: int = 5, after: int = 5) -> Mes
         # Get the target message first
         cursor.execute(
             """
-            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.chat_jid, messages.media_type
+            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.chat_jid, messages.media_type, messages.filename
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
             WHERE messages.id = ?
@@ -512,12 +534,13 @@ def get_message_context(message_id: str, before: int = 5, after: int = 5) -> Mes
             chat_jid=msg_data[5],
             id=msg_data[6],
             media_type=msg_data[8],
+            filename=msg_data[9],
         )
 
         # Get messages before
         cursor.execute(
             """
-            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type
+            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type, messages.filename
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
             WHERE messages.chat_jid = ? AND messages.timestamp < ?
@@ -539,13 +562,14 @@ def get_message_context(message_id: str, before: int = 5, after: int = 5) -> Mes
                     chat_jid=msg[5],
                     id=msg[6],
                     media_type=msg[7],
+                    filename=msg[8],
                 )
             )
 
         # Get messages after
         cursor.execute(
             """
-            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type
+            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type, messages.filename
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
             WHERE messages.chat_jid = ? AND messages.timestamp > ?
@@ -567,6 +591,7 @@ def get_message_context(message_id: str, before: int = 5, after: int = 5) -> Mes
                     chat_jid=msg[5],
                     id=msg[6],
                     media_type=msg[7],
+                    filename=msg[8],
                 )
             )
 
@@ -828,7 +853,8 @@ def get_last_interaction(jid: str) -> dict[str, Any] | None:
                 m.is_from_me,
                 c.jid,
                 m.id,
-                m.media_type
+                m.media_type,
+                m.filename
             FROM messages m
             JOIN chats c ON m.chat_jid = c.jid
             WHERE m.sender IN ({placeholders}) OR c.jid = ?
@@ -852,6 +878,7 @@ def get_last_interaction(jid: str) -> dict[str, Any] | None:
             chat_jid=msg_data[5],
             id=msg_data[6],
             media_type=msg_data[7],
+            filename=msg_data[8],
         )
 
         return msg_to_dict(message)
@@ -1067,6 +1094,30 @@ def send_audio_message(recipient: str, media_path: str) -> tuple[bool, str]:
         return False, f"Error parsing response: {response.text}"
     except Exception as e:
         return False, f"Unexpected error: {str(e)}"
+
+
+def get_media_metadata(message_id: str, chat_jid: str) -> tuple[str | None, str | None]:
+    """Return (media_type, original_filename) for a message from the local history DB.
+
+    The bridge saves images/videos/audio under generated names without a useful extension
+    (e.g. ``document_<ts>_<id>`` for documents), so the original ``filename`` column — which
+    carries the real extension for documents — is what the converter needs to route
+    docx/xlsx/pptx correctly.
+    """
+    try:
+        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        try:
+            row = conn.execute(
+                "SELECT media_type, filename FROM messages WHERE id = ? AND chat_jid = ?",
+                (message_id, chat_jid),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row:
+            return row[0], row[1]
+    except sqlite3.Error as e:
+        print(f"Database error looking up media metadata: {e}")
+    return None, None
 
 
 def download_media(message_id: str, chat_jid: str) -> str | None:
