@@ -17,6 +17,8 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -1472,47 +1474,16 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		logger.Warnf("Failed to store message: %v", err)
 	}
 
-	// For image messages, download media synchronously so we can include the base64
-	// payload in the webhook. Other media types (video, audio, document) are still
-	// downloaded asynchronously since they are not passed to the AI vision pipeline.
+	// Cache incoming media on receipt via the shared ban-safe downloader
+	// (rate-limited, low concurrency, transient-only retry — see
+	// enqueueMediaDownload). This read-only deployment never sets WEBHOOK_URL,
+	// so we no longer download images synchronously to build a webhook payload;
+	// imageDownloadPath/imageMimeType stay empty and the webhook senders no-op
+	// without a URL.
 	var imageDownloadPath string
 	var imageMimeType string
-	if mediaType == "image" && url != "" && len(mediaKey) > 0 {
-		logger.Infof("Downloading image media for message %s (synchronous)", msg.Info.ID)
-		success, _, _, dlPath, dlErr := downloadMedia(client, messageStore, msg.Info.ID, chatJID)
-		if success && dlErr == nil {
-			imageDownloadPath = dlPath
-			// Detect MIME type by sniffing the actual file bytes rather than
-			// trusting the generated filename extension (always .jpg).
-			if f, openErr := os.Open(dlPath); openErr == nil {
-				buf := make([]byte, 512)
-				if n, readErr := f.Read(buf); readErr == nil || n > 0 {
-					imageMimeType = http.DetectContentType(buf[:n])
-				}
-				_ = f.Close()
-			}
-			if imageMimeType == "" {
-				imageMimeType = "application/octet-stream"
-			}
-			logger.Infof("✅ Image downloaded: %s (%s)", dlPath, imageMimeType)
-		} else {
-			logger.Warnf("❌ Image download failed: %v", dlErr)
-			// Fall back to async download so media is cached for future MCP tool calls
-			go func() {
-				_, _, _, _, _ = downloadMedia(client, messageStore, msg.Info.ID, chatJID)
-			}()
-		}
-	} else if mediaType != "" && mediaType != "image" && url != "" && len(mediaKey) > 0 {
-		// Non-image media: async download for caching only (not sent to vision pipeline)
-		logger.Infof("Auto-downloading %s media for message %s", mediaType, msg.Info.ID)
-		go func() {
-			success, _, _, downloadPath, err := downloadMedia(client, messageStore, msg.Info.ID, chatJID)
-			if success && err == nil {
-				logger.Infof("✅ Auto-downloaded media: %s", downloadPath)
-			} else {
-				logger.Warnf("❌ Auto-download failed: %v", err)
-			}
-		}()
+	if mediaType != "" && url != "" && len(mediaKey) > 0 {
+		enqueueMediaDownload(client, messageStore, msg.Info.ID, chatJID, mediaType, logger)
 	}
 
 	// Send webhook for incoming messages.
@@ -1635,6 +1606,91 @@ func (d *MediaDownloader) GetMediaType() whatsmeow.MediaType {
 	return d.MediaType
 }
 
+// ---- Ban-safe media download manager --------------------------------------
+//
+// The bridge caches incoming media on receipt. whatsmeow is an unofficial
+// client, so bursty/non-human download patterns risk a WhatsApp ban. Every live
+// auto-download is funneled through:
+//   - a shared rate limiter (min interval between downloads across all workers),
+//   - a small concurrency semaphore,
+//   - a transient-only retry (4xx like 403/404/410 = expired/gone, never retried),
+//   - a pause while the client is logged out.
+// History-sync bulk downloading is intentionally NOT done here (it is the
+// burstiest, highest-ban-risk path); historical catch-up is handled by the
+// separate, paced, user-run backfill script instead.
+const (
+	mediaDLMinInterval = 1 * time.Second // ~1 download/sec shared ceiling
+	mediaDLConcurrency = 3
+	mediaDLMaxAttempts = 2
+)
+
+var (
+	mediaDLSem    = make(chan struct{}, mediaDLConcurrency)
+	mediaDLRateMu sync.Mutex
+	mediaDLNext   time.Time
+	mediaDLPaused atomic.Bool
+)
+
+// mediaDLWait blocks until this caller's rate-limit slot. Slots are handed out
+// at least mediaDLMinInterval apart across all concurrent workers.
+func mediaDLWait() {
+	mediaDLRateMu.Lock()
+	now := time.Now()
+	if mediaDLNext.After(now) {
+		wait := mediaDLNext.Sub(now)
+		mediaDLNext = mediaDLNext.Add(mediaDLMinInterval)
+		mediaDLRateMu.Unlock()
+		time.Sleep(wait)
+		return
+	}
+	mediaDLNext = now.Add(mediaDLMinInterval)
+	mediaDLRateMu.Unlock()
+}
+
+// isTransientDownloadErr reports whether a download error is worth retrying.
+// A 4xx from the CDN (403/404/410 — expired or gone) is permanent; network
+// errors, timeouts and 5xx are transient.
+func isTransientDownloadErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return !strings.Contains(err.Error(), "status code 4")
+}
+
+// enqueueMediaDownload caches a message's media asynchronously through the
+// shared rate limiter + concurrency cap + transient-only retry + logout pause.
+func enqueueMediaDownload(client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID, mediaType string, logger waLog.Logger) {
+	go func() {
+		if mediaDLPaused.Load() {
+			logger.Warnf("Media downloads paused (client logged out); skipping %s", messageID)
+			return
+		}
+		mediaDLSem <- struct{}{}
+		defer func() { <-mediaDLSem }()
+
+		for attempt := 1; attempt <= mediaDLMaxAttempts; attempt++ {
+			mediaDLWait()
+			success, _, _, path, err := downloadMedia(client, messageStore, messageID, chatJID)
+			if success && err == nil {
+				logger.Infof("✅ Cached %s media: %s", mediaType, path)
+				return
+			}
+			if !isTransientDownloadErr(err) {
+				logger.Warnf("❌ Media download failed (permanent, no retry) for %s: %v", messageID, err)
+				return
+			}
+			if attempt < mediaDLMaxAttempts {
+				backoff := time.Duration(attempt)*3*time.Second + time.Duration(rand.Intn(1500))*time.Millisecond
+				logger.Warnf("Media download transient failure for %s (attempt %d/%d): %v; retrying in %s",
+					messageID, attempt, mediaDLMaxAttempts, err, backoff)
+				time.Sleep(backoff)
+			} else {
+				logger.Warnf("❌ Media download failed after %d attempts for %s: %v", mediaDLMaxAttempts, messageID, err)
+			}
+		}
+	}()
+}
+
 // Function to download media from a message
 func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string) (bool, string, string, string, error) {
 	// Query the database for the message including timestamp
@@ -1750,24 +1806,29 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	return true, mediaType, filename, absPath, nil
 }
 
-// Extract direct path from a WhatsApp media URL
+// Extract direct path from a WhatsApp media URL.
+//
+// The direct path is everything after the CDN host, INCLUDING the query string.
+// whatsmeow's DownloadMediaWithPath builds the download URL as
+// `https://<media-conn-host><directPath>&hash=...&mms-type=...`, so the direct
+// path must keep its `?ccb=...&oh=...&oe=...&_nc_sid=...` query — those are the
+// auth params. Stripping the query (as this function used to) yields a malformed,
+// unauthenticated URL and WhatsApp returns 403 for every download, even fresh
+// media. (WhatsApp began enforcing this around 2026-06-08.)
+//
+// Example URL:
+//
+//	https://mmg.whatsapp.net/o1/v/t24/f2/m239/AQN5...?ccb=9-4&oh=...&oe=...&_nc_sid=...
+//
+// -> /o1/v/t24/f2/m239/AQN5...?ccb=9-4&oh=...&oe=...&_nc_sid=...
 func extractDirectPathFromURL(url string) string {
-	// The direct path is typically in the URL, we need to extract it
-	// Example URL: https://mmg.whatsapp.net/v/t62.7118-24/13812002_698058036224062_3424455886509161511_n.enc?ccb=11-4&oh=...
-
-	// Find the path part after the domain
+	// Find the path part after the domain (keep the query intact).
 	parts := strings.SplitN(url, ".net/", 2)
 	if len(parts) < 2 {
 		return url // Return original URL if parsing fails
 	}
 
-	pathPart := parts[1]
-
-	// Remove query parameters
-	pathPart = strings.SplitN(pathPart, "?", 2)[0]
-
-	// Create proper direct path format
-	return "/" + pathPart
+	return "/" + parts[1]
 }
 
 // Start a REST API server to expose the WhatsApp client functionality.
@@ -2203,9 +2264,11 @@ func main() {
 
 		case *events.Connected:
 			logger.Infof("✓ Successfully connected to WhatsApp servers")
+			mediaDLPaused.Store(false) // resume media caching (circuit breaker reset)
 
 		case *events.LoggedOut:
 			logger.Warnf("⚠️  Device logged out, please scan QR code to log in again")
+			mediaDLPaused.Store(true) // halt media downloads until re-paired/reconnected
 
 		case *events.Disconnected:
 			logger.Warnf("⚠️  Disconnected from WhatsApp servers, will attempt reconnection...")
