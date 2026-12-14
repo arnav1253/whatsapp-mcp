@@ -1,12 +1,16 @@
+import base64
+import binascii
 import logging
 import os
+import re
 import signal
 import sys
+import uuid
 from typing import Any
 
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.github import GitHubProvider
-from mcp.types import ContentBlock, TextContent
+from mcp.types import ContentBlock, TextContent, ToolAnnotations
 
 from media_convert import build_media_content
 from whatsapp import (
@@ -42,11 +46,20 @@ from whatsapp import (
 from whatsapp import (
     search_contacts as whatsapp_search_contacts,
 )
+from whatsapp import (
+    send_audio_message as whatsapp_send_audio_message,
+)
+from whatsapp import (
+    send_file as whatsapp_send_file,
+)
+from whatsapp import (
+    send_message as whatsapp_send_message,
+)
 
-# NOTE (read-only deployment): send_message / send_file / send_audio_message are
-# intentionally NOT imported and NOT exposed as tools. The point is to eliminate
-# the outbound-send (exfiltration) vector entirely, not gate it. The Go bridge's
-# /api/send and /api/typing routes are also disabled (see whatsapp-bridge/main.go).
+# NOTE (arnav-send-v1): send_message / send_file / send_audio_message ARE exposed as
+# write tools (see bottom of file). Sending is gated by the per-tool "Needs approval"
+# setting in the claude.ai connector, not in code. The Go bridge's /api/send +
+# /api/typing routes are correspondingly enabled (see whatsapp-bridge/main.go).
 
 logger = logging.getLogger("whatsapp-mcp")
 
@@ -349,7 +362,141 @@ def get_message_context(message_id: str, before: int = 5, after: int = 5) -> dic
     return context
 
 
-# send_message / send_file / send_audio_message removed for read-only deployment.
+# ---------------------------------------------------------------------------
+# Send tools (arnav-send-v1). These send REAL WhatsApp messages from the user's
+# personal number. They carry write annotations (readOnlyHint=False,
+# destructiveHint=True, openWorldHint=True) so the claude.ai connector UI groups
+# them as write tools — set each to "Needs approval" there. There are NO in-code
+# safeguards (no allowlist / rate limit / confirm): the approval gate is Claude.
+# ---------------------------------------------------------------------------
+
+# Bridge's default allowed media root (see whatsapp-bridge/media_path.go). Claude
+# calls these tools from Anthropic's cloud, so content arrives base64-encoded; we
+# materialize it to a file under this root (unique subdir keeps the original
+# filename intact for WhatsApp) and hand the bridge the path.
+_OUTBOX_DIR = os.path.expanduser(
+    os.environ.get("WHATSAPP_OUTBOX_DIR", "~/.local/share/whatsapp-mcp/outbox")
+)
+
+_SEND_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, openWorldHint=True
+)
+
+
+def _materialize_upload(filename: str, content_base64: str) -> str:
+    """Decode base64 content to a fresh file under the outbox and return its path.
+
+    Each call gets its own uuid subdir so the original filename (and therefore the
+    document name shown in WhatsApp, and the extension the bridge routes on) is
+    preserved without collisions.
+    """
+    safe_name = os.path.basename(filename or "").strip() or "file"
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", safe_name)
+    try:
+        data = base64.b64decode(content_base64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"content_base64 is not valid base64: {exc}") from None
+    sub = os.path.join(_OUTBOX_DIR, uuid.uuid4().hex)
+    os.makedirs(sub, exist_ok=True)
+    path = os.path.join(sub, safe_name)
+    with open(path, "wb") as fh:
+        fh.write(data)
+    return path
+
+
+@mcp.tool(annotations=_SEND_ANNOTATIONS)
+def send_message(recipient: str, message: str) -> list[ContentBlock]:
+    """Send a REAL WhatsApp text message from the user's personal number.
+
+    This is a write action — it sends an actual message that the recipient will
+    see as coming from the user. Make sure the recipient and wording are correct.
+
+    Args:
+        recipient: Phone number with country code and NO '+' (e.g. "12025551234"),
+                   or a chat JID — individual ("12025551234@s.whatsapp.net") or
+                   group ("...@g.us").
+        message: The text to send.
+    """
+    success, status = whatsapp_send_message(recipient, message)
+    return [TextContent(type="text", text=f"success={success}; {status}")]
+
+
+@mcp.tool(annotations=_SEND_ANNOTATIONS)
+def send_file(
+    recipient: str,
+    filename: str,
+    content_base64: str | None = None,
+    file_path: str | None = None,
+    caption: str | None = None,
+) -> list[ContentBlock]:
+    """Send a REAL WhatsApp file/attachment from the user's personal number.
+
+    Write action. Images (jpg/png/gif/webp) are sent as image messages, video
+    (mp4/avi/mov) as video, everything else as a document keeping its original
+    filename. Provide the bytes via content_base64 + filename (the normal path,
+    since Claude runs in Anthropic's cloud and has no file path on this server);
+    file_path is only for a file already present on the server.
+
+    Args:
+        recipient: Phone number (country code, no '+') or chat JID (individual/group).
+        filename: Original filename WITH extension — determines how WhatsApp shows it
+                  and whether it's sent as image/video/document.
+        content_base64: Base64-encoded file contents (preferred input).
+        file_path: Absolute path to a file already on the server (alternative).
+        caption: Optional caption (shown with image/video/document).
+    """
+    if content_base64:
+        try:
+            media_path = _materialize_upload(filename, content_base64)
+        except ValueError as exc:
+            return [TextContent(type="text", text=f"success=False; {exc}")]
+    elif file_path:
+        media_path = file_path
+    else:
+        return [
+            TextContent(
+                type="text",
+                text="success=False; provide content_base64 (preferred) or file_path",
+            )
+        ]
+    success, status = whatsapp_send_file(recipient, media_path, caption or "")
+    return [TextContent(type="text", text=f"success={success}; {status}")]
+
+
+@mcp.tool(annotations=_SEND_ANNOTATIONS)
+def send_audio_message(
+    recipient: str,
+    content_base64: str | None = None,
+    file_path: str | None = None,
+) -> list[ContentBlock]:
+    """Send a REAL WhatsApp voice note from the user's personal number.
+
+    Write action. Sent as a playable voice note (PTT). Input audio is converted to
+    Opus .ogg server-side with ffmpeg if it isn't already; if conversion fails the
+    server likely needs ffmpeg installed. Provide bytes via content_base64 (Claude
+    runs in Anthropic's cloud); file_path is for a file already on the server.
+
+    Args:
+        recipient: Phone number (country code, no '+') or chat JID (individual/group).
+        content_base64: Base64-encoded audio contents (preferred input).
+        file_path: Absolute path to an audio file already on the server (alternative).
+    """
+    if content_base64:
+        try:
+            media_path = _materialize_upload("voice.input", content_base64)
+        except ValueError as exc:
+            return [TextContent(type="text", text=f"success=False; {exc}")]
+    elif file_path:
+        media_path = file_path
+    else:
+        return [
+            TextContent(
+                type="text",
+                text="success=False; provide content_base64 (preferred) or file_path",
+            )
+        ]
+    success, status = whatsapp_send_audio_message(recipient, media_path)
+    return [TextContent(type="text", text=f"success={success}; {status}")]
 
 
 @mcp.tool()

@@ -1026,7 +1026,7 @@ def send_message(recipient: str, message: str) -> tuple[bool, str]:
         return False, f"Unexpected error: {str(e)}"
 
 
-def send_file(recipient: str, media_path: str) -> tuple[bool, str]:
+def send_file(recipient: str, media_path: str, caption: str = "") -> tuple[bool, str]:
     try:
         # Validate input
         if not recipient:
@@ -1039,7 +1039,8 @@ def send_file(recipient: str, media_path: str) -> tuple[bool, str]:
             return False, f"Media file not found: {media_path}"
 
         url = f"{WHATSAPP_API_BASE_URL}/send"
-        payload = {"recipient": recipient, "media_path": media_path}
+        # The bridge uses the "message" field as the caption for image/video/document.
+        payload = {"recipient": recipient, "media_path": media_path, "message": caption}
 
         response = requests.post(url, json=payload, headers=_bridge_headers())
 

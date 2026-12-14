@@ -1866,9 +1866,8 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 	// Outbound send is the exfiltration vector we deliberately eliminate.
 	// The original handler below is kept (unreachable) only to avoid churn.
 	mux.HandleFunc("/api/send", auth(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "send disabled: read-only deployment", http.StatusForbidden)
-		return
-
+		// Send ENABLED (arnav-send-v1). Sending is gated by the per-tool
+		// "Needs approval" setting in the claude.ai connector, not in code.
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -2002,11 +2001,8 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 	}))
 
 	// Handler for sending typing indicator
-	// /api/typing DISABLED for read-only deployment (no outbound presence/signals).
+	// /api/typing ENABLED (arnav-send-v1) — outbound presence/typing signals.
 	mux.HandleFunc("/api/typing", auth(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "typing disabled: read-only deployment", http.StatusForbidden)
-		return
-
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)

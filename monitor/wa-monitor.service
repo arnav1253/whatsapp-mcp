@@ -1,0 +1,8 @@
+[Unit]
+Description=WhatsApp bridge disconnect monitor (ntfy alert)
+After=whatsapp-bridge.service
+
+[Service]
+Type=oneshot
+User=arnav
+ExecStart=/home/arnav/whatsapp-mcp/monitor/wa-monitor.sh

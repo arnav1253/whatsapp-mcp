@@ -53,3 +53,8 @@ build/
 .coverage
 htmlcov/
 /store
+
+# local backup binaries + monitor runtime state (not source)
+whatsapp-bridge/*.bak
+whatsapp-bridge/whatsapp-bridge.bak.*
+monitor/.wa-monitor-state
