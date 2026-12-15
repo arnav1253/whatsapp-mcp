@@ -12,6 +12,7 @@ from fastmcp import FastMCP
 from fastmcp.server.auth.providers.github import GitHubProvider
 from mcp.types import ContentBlock, TextContent, ToolAnnotations
 
+import upload as wa_upload
 from media_convert import build_media_content
 from whatsapp import (
     download_media as whatsapp_download_media,
@@ -496,6 +497,92 @@ def send_audio_message(
             )
         ]
     success, status = whatsapp_send_audio_message(recipient, media_path)
+    return [TextContent(type="text", text=f"success={success}; {status}")]
+
+
+# ---------------------------------------------------------------------------
+# Large-file upload flow (arnav-upload-v1) — Slack-style out-of-band upload.
+# base64 (above) is fine for tiny files; for large files Claude mints a signed
+# one-time URL, PUTs the bytes with curl to the PUBLIC /upload/ endpoint (HMAC-
+# gated, no OAuth), then sends the saved file via complete_file_upload.
+# ---------------------------------------------------------------------------
+
+_UPLOAD_BASE_URL = os.environ.get("MCP_BASE_URL", "https://whatsapp.arnavdev.com")
+
+
+@mcp.custom_route("/upload/{upload_id}", methods=["PUT"])
+async def _upload_endpoint(request):  # noqa: ANN001 — Starlette Request
+    # PUBLIC endpoint (no GitHub OAuth — curl can't do the OAuth dance). Protected by
+    # the HMAC signature in the query string; see upload.handle_upload.
+    return await wa_upload.handle_upload(request)
+
+
+@mcp.tool()
+def get_file_upload_url(filename: str, size_bytes: int) -> list[ContentBlock]:
+    """Mint a one-time signed URL for uploading a LARGE file to WhatsApp (Slack-style).
+
+    Use this instead of send_file's content_base64 when the file is big (base64 only
+    works for tiny files). Returns a URL to PUT the raw bytes to with curl; the link is
+    signed, expires in 15 minutes, works exactly once, and accepts a file of exactly
+    size_bytes (max 64 MB). This tool only mints the link — it does NOT send anything.
+    After uploading, call `complete_file_upload` with the returned upload_id to actually
+    send it.
+
+    Args:
+        filename: Original filename WITH extension (determines how WhatsApp shows/sends it).
+        size_bytes: Exact size of the file in bytes (the upload must match exactly).
+    """
+    try:
+        info = wa_upload.make_upload_url(_UPLOAD_BASE_URL, filename, size_bytes)
+    except ValueError as exc:
+        return [TextContent(type="text", text=f"error: {exc}")]
+    curl = f'curl -T "<local-file>" "{info["url"]}"'
+    text = (
+        f"upload_id: {info['upload_id']}\n"
+        f"filename: {info['filename']}\n"
+        f"size_bytes: {info['size']}\n"
+        f"expires_in: 15 min\n"
+        f"url: {info['url']}\n\n"
+        f"Upload the file with:\n  {curl}\n"
+        f"Then call complete_file_upload(upload_id, recipient[, caption][, as_voice_note])."
+    )
+    return [TextContent(type="text", text=text)]
+
+
+@mcp.tool(annotations=_SEND_ANNOTATIONS)
+def complete_file_upload(
+    upload_id: str,
+    recipient: str,
+    caption: str | None = None,
+    as_voice_note: bool = False,
+) -> list[ContentBlock]:
+    """Send a file that was already uploaded via get_file_upload_url + curl.
+
+    Write action — sends a REAL WhatsApp message from the user's personal number. Looks up
+    the file saved for upload_id and sends it with the normal send path: image/video/
+    document by extension (with optional caption), or as a voice note if as_voice_note=True.
+
+    Args:
+        upload_id: The id returned by get_file_upload_url (after the curl upload succeeded).
+        recipient: Phone number (country code, no '+') or chat JID (individual/group).
+        caption: Optional caption (ignored for voice notes).
+        as_voice_note: If true, send as a playable voice note (transcoded to Opus if needed).
+    """
+    media_path = wa_upload.saved_file_for(upload_id)
+    if not media_path:
+        return [
+            TextContent(
+                type="text",
+                text=(
+                    f"success=False; no uploaded file for upload_id={upload_id!r} "
+                    "(not uploaded yet, expired, or wrong id)"
+                ),
+            )
+        ]
+    if as_voice_note:
+        success, status = whatsapp_send_audio_message(recipient, media_path)
+    else:
+        success, status = whatsapp_send_file(recipient, media_path, caption or "")
     return [TextContent(type="text", text=f"success={success}; {status}")]
 
 
